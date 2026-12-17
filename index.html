@@ -658,6 +658,7 @@
         activeTab: prefs.activeTab || 'alimentacion',
         activeProfileId: prefs.activeProfileId || '',
         selectedDate: prefs.selectedDate || todayIsoLocal(),
+        changingWorkoutDate: '',
         groceryPeriod: prefs.groceryPeriod || 'week',
         foods: [],
         profiles: []
@@ -2248,13 +2249,14 @@
         const hasUpperBody = activeRoutines.some(r => r.isUpperBody);
         const editPlan = canEditPlan(profile);
         const canLog = canLogProgress(profile);
+        const isChangingRoutine = canLog && (state.changingWorkoutDate === dateIso || activeRoutines.length === 0);
 
         return `
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 class="text-base sm:text-lg font-bold m-0">Entrenamiento — ${DAYS_ES[dow - 1]} (${fmtShortDate(dateIso)})</h2>
               <p class="text-xs m-0" style="color: var(--fit-muted);">
-                ${canLog ? 'Selecciona qué parte(s) del cuerpo entrenas hoy para cargar la rutina actual y capturar tus pesos y repeticiones en tiempo real.' : 'Consulta en modo solo lectura de la rutina y cargas registradas.'}
+                ${canLog ? 'Captura tus pesos y repeticiones en tiempo real; cada hilera se ilumina en verde automáticamente.' : 'Consulta en modo solo lectura de la rutina y cargas registradas.'}
               </p>
             </div>
             <div class="flex flex-wrap items-center gap-2">
@@ -2271,28 +2273,46 @@
 
           <div class="fit-card p-4 space-y-3">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <span class="text-xs font-bold uppercase tracking-wide" style="color: var(--fit-muted);">Partes del cuerpo para este ${DAYS_ES[dow - 1]}</span>
-              <div class="flex items-center gap-2">
-                ${editPlan ? `<button onclick="window.FC.saveDefaultDowSchedule()" class="fit-btn fit-btn-secondary py-1 px-2.5 text-xs">Fijar para todos los ${DAYS_ES[dow - 1]}</button>` : ''}
-                ${canLog ? `
-                  <button onclick="window.FC.toggleWorkoutCompleted()" class="fit-btn ${workout.completed ? 'fit-btn-primary' : 'fit-btn-secondary'} py-1 px-3 text-xs">
-                    ${workout.completed ? '✓ Sesión completada' : 'Marcar sesión completada'}
-                  </button>
-                ` : `<span class="fit-badge ${workout.completed ? 'fit-badge-emerald' : 'fit-badge-muted'}">${workout.completed ? '✓ Completada' : 'Pendiente'}</span>`}
+              <span class="text-xs font-bold uppercase tracking-wide" style="color: var(--fit-muted);">
+                ${isChangingRoutine ? `Elige la rutina para este ${DAYS_ES[dow - 1]}` : `Rutina fijada — ${DAYS_ES[dow - 1]}`}
+              </span>
+              <div class="flex flex-wrap items-center gap-2">
+                ${isChangingRoutine ? `
+                  ${activeRoutines.length > 0 ? `<button onclick="window.FC.confirmDayRoutine()" class="fit-btn fit-btn-primary py-1 px-2.5 text-xs">Fijar solo hoy</button>` : ''}
+                  ${editPlan && activeRoutines.length > 0 ? `<button onclick="window.FC.saveDefaultDowSchedule()" class="fit-btn fit-btn-secondary py-1 px-2.5 text-xs">Fijar para todos los ${DAYS_ES[dow - 1]}</button>` : ''}
+                ` : `
+                  ${canLog ? `<button onclick="window.FC.openChangeDayRoutine()" class="fit-btn fit-btn-secondary py-1 px-2.5 text-xs">${ICONS.edit}<span>Cambiar rutina del día</span></button>` : ''}
+                  ${canLog ? `
+                    <button onclick="window.FC.toggleWorkoutCompleted()" class="fit-btn ${workout.completed ? 'fit-btn-primary' : 'fit-btn-secondary'} py-1 px-3 text-xs">
+                      ${workout.completed ? '✓ Sesión completada' : 'Marcar sesión completada'}
+                    </button>
+                  ` : `<span class="fit-badge ${workout.completed ? 'fit-badge-emerald' : 'fit-badge-muted'}">${workout.completed ? '✓ Completada' : 'Pendiente'}</span>`}
+                `}
               </div>
             </div>
 
-            <div class="flex flex-wrap gap-2">
-              ${routinesList.map(rt => {
-                const active = selectedParts.includes(rt.id);
-                return `
-                  <button ${canLog ? `onclick="window.FC.toggleWorkoutBodyPart('${rt.id}')"` : 'disabled'} class="px-3 py-1.5 rounded-xl text-xs font-semibold ${canLog ? 'cursor-pointer' : 'opacity-80'} border"
-                    style="background-color: ${active ? 'var(--fit-emerald-soft)' : 'var(--fit-surface-2)'}; border-color: ${active ? 'var(--fit-emerald)' : 'var(--fit-border)'}; color: ${active ? 'var(--fit-emerald)' : 'var(--fit-text)'};">
-                    ${active ? '✓ ' : ''}${escapeHtml(rt.name)}
-                  </button>
-                `;
-              }).join('')}
-            </div>
+            ${isChangingRoutine ? `
+              <div class="flex flex-wrap gap-2">
+                ${routinesList.map(rt => {
+                  const active = selectedParts.includes(rt.id);
+                  return `
+                    <button onclick="window.FC.toggleWorkoutBodyPart('${rt.id}')" class="px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer border"
+                      style="background-color: ${active ? 'var(--fit-emerald-soft)' : 'var(--fit-surface-2)'}; border-color: ${active ? 'var(--fit-emerald)' : 'var(--fit-border)'}; color: ${active ? 'var(--fit-emerald)' : 'var(--fit-text)'};">
+                      ${active ? '✓ ' : ''}${escapeHtml(rt.name)}
+                    </button>
+                  `;
+                }).join('')}
+              </div>
+            ` : `
+              <div class="flex flex-wrap items-center gap-2">
+                ${activeRoutines.map(rt => `
+                  <span class="px-3 py-1.5 rounded-xl text-xs font-bold border inline-flex items-center gap-1.5"
+                    style="background-color: var(--fit-emerald-soft); border-color: var(--fit-emerald); color: var(--fit-emerald);">
+                    ✓ ${escapeHtml(rt.name)}
+                  </span>
+                `).join('')}
+              </div>
+            `}
 
             ${hasUpperBody ? `
               <div class="p-3 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs" style="background-color: var(--fit-amber-soft); border: 1px solid rgba(245,158,11,0.3);">
@@ -4590,6 +4610,17 @@
           render();
           syncDayLogToCloud(p.id, state.selectedDate, getDayLog(p, state.selectedDate));
         },
+        openChangeDayRoutine() {
+          const p = getProfile();
+          if (!canLogProgress(p)) { showToast('Modo solo consulta (Administrador)'); return; }
+          state.changingWorkoutDate = state.selectedDate;
+          render();
+        },
+        confirmDayRoutine() {
+          state.changingWorkoutDate = '';
+          render();
+          showToast('Rutina del día fijada');
+        },
         saveDefaultDowSchedule() {
           const p = getProfile();
           if (!canEditPlan(p)) return;
@@ -4598,8 +4629,10 @@
           const dow = getDowMon1(state.selectedDate);
           if (!c.weeklySchedule) c.weeklySchedule = {};
           c.weeklySchedule[dow] = [...w.bodyParts];
+          state.changingWorkoutDate = '';
+          render();
           syncProfileToCloud(p);
-          showToast(`Guardado para todos los ${DAYS_ES[dow - 1]}`);
+          showToast(`Fijado para todos los ${DAYS_ES[dow - 1]}`);
         },
         toggleWorkoutCompleted() {
           const p = getProfile();
