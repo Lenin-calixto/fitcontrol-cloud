@@ -629,7 +629,8 @@
             activeTab: state.activeTab,
             activeProfileId: state.activeProfileId,
             selectedDate: state.selectedDate,
-            groceryPeriod: state.groceryPeriod
+            groceryPeriod: state.groceryPeriod,
+            equipOverrides: state.equipOverrides || {}
           }));
         } catch {}
       }
@@ -660,12 +661,21 @@
         selectedDate: prefs.selectedDate || todayIsoLocal(),
         changingWorkoutDate: '',
         groceryPeriod: prefs.groceryPeriod || 'week',
+        equipOverrides: prefs.equipOverrides || {},
+        workoutPlayer: {
+          active: false,
+          index: 0,
+          draft: null, // { key, weight, reps, pauses, drops }
+          restEndMs: 0,
+          showNote: false
+        },
         foods: [],
         profiles: []
       };
 
       let realtimeChannel = null;
       let toastTimer = null;
+      let restTimerInterval = null;
       let pendingRemoteReload = false;
       const debounceTimers = {};
 
@@ -975,7 +985,7 @@
       function handleRemoteChange() {
         clearTimeout(debounceTimers._remote);
         debounceTimers._remote = setTimeout(() => {
-          if (isUserTyping() || document.getElementById('modal-root').innerHTML.trim() !== '') {
+          if (isUserTyping() || state.workoutPlayer.active || document.getElementById('modal-root').innerHTML.trim() !== '') {
             pendingRemoteReload = true;
             return;
           }
@@ -1293,6 +1303,236 @@
         }
         return arr;
       }
+
+      // =========================================================================
+      // WORKOUT PLAYER ENGINE (Placas vs Peso Libre + Biseries Intercaladas)
+      // =========================================================================
+      function normalizeAccents(str) {
+        return String(str || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+      }
+      function detectExerciseEquipment(exName) {
+        const n = normalizeAccents(exName);
+        // Free weights & plate-loaded machines (barbells, dumbbells, Smith, Hack, 45° Press, Calf seated discs, bodyweight)
+        const freeRe = /\b(barra|mancuerna|mancuernas|smith|hack|pendulo|prensa de 45|costurera|sentadilla|peso muerto|desplante|bulgaro|disco|hip thrust|puentes|fondos|crunch|hiperextension|martillo|concentrado)\b/;
+        if (freeRe.test(n)) return 'free';
+        // Selectorized machines & cable stacks (placas)
+        const machineRe = /\b(polea|maquina|pec fly|cross over|crossover|jalon|pull down|pulldown|face pull|pull face|abductor|abductores|aductor|aductores|extension|extensiones|femoral|remo sentado|dominadas asistidas|copa a una mano|cable|contractor|posteriores)\b/;
+        if (machineRe.test(n)) return 'machine';
+        return 'free';
+      }
+      function getExerciseEquipConfig(ex, unit) {
+        const ov = (state.equipOverrides && ex && state.equipOverrides[ex.id]) || {};
+        const type = ov.type || detectExerciseEquipment(ex ? ex.name : '');
+        const isKg = unit !== 'lb';
+        if (type === 'machine') {
+          const options = isKg ? [2.5, 5, 7, 7.5] : [5, 10, 15];
+          const defaultStep = isKg ? 5 : 10;
+          const savedStep = isKg ? ov.stepKg : ov.stepLb;
+          const step = (savedStep && Number(savedStep) > 0) ? Number(savedStep) : defaultStep;
+          return { type: 'machine', step, options };
+        }
+        const options = isKg ? [1.25, 2.5, 5, 10] : [2.5, 5, 10];
+        const defaultStep = isKg ? 2.5 : 5;
+        const savedStep = isKg ? ov.stepKg : ov.stepLb;
+        const step = (savedStep && Number(savedStep) > 0) ? Number(savedStep) : defaultStep;
+        return { type: 'free', step, options };
+      }
+      function formatPlateBadge(weightVal, equipCfg) {
+        if (!equipCfg || equipCfg.type !== 'machine') return '';
+        const w = parseFloat(weightVal);
+        if (isNaN(w) || w <= 0 || !equipCfg.step) return '0 placas';
+        const plates = w / equipCfg.step;
+        const rounded = Math.round(plates * 10) / 10;
+        return Number.isInteger(rounded) ? `Placa ${rounded}` : `~${rounded} placas`;
+      }
+      function parseFirstTargetNumber(str) {
+        const m = String(str || '').match(/\d+/);
+        return m ? Number(m[0]) : 10;
+      }
+      function isSetEntryDone(sVal, spec) {
+        const hasCell = v => v !== '' && v !== null && v !== undefined && String(v).trim() !== '';
+        if (!sVal) return false;
+        if (spec && spec.type === 'drop') {
+          const dropCount = parseDropTargets(spec).length;
+          const arr = normalizeDropArray(sVal, dropCount);
+          return arr.length > 0 && arr.every(d => hasCell(d.weight) && hasCell(d.reps));
+        }
+        return hasCell(sVal.weight) && hasCell(sVal.reps);
+      }
+      function buildWorkoutQueue(activeRoutines, workout) {
+        const queue = [];
+        const getSetCount = (ex) => {
+          const exLog = (workout && workout.exercises && workout.exercises[ex.id]) || { sets: [] };
+          return Math.max((ex.sets || []).length, (exLog.sets || []).length, 1);
+        };
+        (activeRoutines || []).forEach(rt => {
+          const exercises = rt.exercises || [];
+          const visited = new Set();
+          for (let i = 0; i < exercises.length; i++) {
+            const ex = exercises[i];
+            if (!ex || visited.has(ex.id)) continue;
+            const grpKey = String(ex.supersetGroup || '').trim().toLowerCase();
+            if (grpKey) {
+              // Gather all exercises in this routine belonging to the same biserie/triserie group
+              const group = [];
+              for (let j = i; j < exercises.length; j++) {
+                const cand = exercises[j];
+                if (cand && !visited.has(cand.id) && String(cand.supersetGroup || '').trim().toLowerCase() === grpKey) {
+                  visited.add(cand.id);
+                  group.push(cand);
+                }
+              }
+              if (group.length > 1) {
+                const maxSets = Math.max(...group.map(getSetCount));
+                for (let sIdx = 0; sIdx < maxSets; sIdx++) {
+                  group.forEach((gEx, gIdx) => {
+                    const totalSets = getSetCount(gEx);
+                    if (sIdx < totalSets) {
+                      queue.push({
+                        rtId: rt.id, rtName: rt.name, routineNotes: rt.routineNotes || '',
+                        ex: gEx, exId: gEx.id, setIdx: sIdx, totalSets,
+                        spec: (gEx.sets && gEx.sets[sIdx]) || { targetReps: 'Extra', type: 'normal' },
+                        supersetLabel: gEx.supersetGroup,
+                        supersetPos: gIdx + 1,
+                        supersetTotal: group.length,
+                        partnerName: group[(gIdx + 1) % group.length].name
+                      });
+                    }
+                  });
+                }
+                continue;
+              }
+            }
+            visited.add(ex.id);
+            const totalSets = getSetCount(ex);
+            for (let sIdx = 0; sIdx < totalSets; sIdx++) {
+              queue.push({
+                rtId: rt.id, rtName: rt.name, routineNotes: rt.routineNotes || '',
+                ex, exId: ex.id, setIdx: sIdx, totalSets,
+                spec: (ex.sets && ex.sets[sIdx]) || { targetReps: 'Extra', type: 'normal' },
+                supersetLabel: '', supersetPos: 0, supersetTotal: 1, partnerName: ''
+              });
+            }
+          }
+        });
+        return queue.map((item, idx) => ({
+          ...item,
+          queueIdx: idx,
+          stepKey: `${item.exId}:${item.setIdx}`
+        }));
+      }
+      function getPlayerStepDraft(profile, workout, step) {
+        const unit = profile.weightUnit || 'kg';
+        const equipCfg = getExerciseEquipConfig(step.ex, unit);
+        const exLog = (workout && workout.exercises && workout.exercises[step.exId]) || { sets: [], sessionNote: '' };
+        const savedSet = exLog.sets && exLog.sets[step.setIdx];
+        const prevEntry = getExerciseHistoryBefore(profile, step.exId, state.selectedDate)[0] || null;
+        const prevSet = prevEntry && prevEntry.sets && (prevEntry.sets[step.setIdx] || prevEntry.sets[0]);
+
+        // Check if current draft matches this exact step
+        const curDraft = state.workoutPlayer.draft;
+        if (curDraft && curDraft.key === step.stepKey) {
+          return curDraft;
+        }
+
+        // Fallback weight from earlier set today -> previous session -> 1 plate (machine) or 0
+        let fallbackWeight = '';
+        for (let k = step.setIdx - 1; k >= 0; k--) {
+          const earlier = exLog.sets && exLog.sets[k];
+          if (earlier && earlier.weight !== '' && earlier.weight != null) { fallbackWeight = String(earlier.weight); break; }
+          if (earlier && Array.isArray(earlier.drops) && earlier.drops[0] && earlier.drops[0].weight !== '') { fallbackWeight = String(earlier.drops[0].weight); break; }
+        }
+        if (fallbackWeight === '' && prevSet) {
+          if (prevSet.weight !== '' && prevSet.weight != null) fallbackWeight = String(prevSet.weight);
+          else if (Array.isArray(prevSet.drops) && prevSet.drops[0] && prevSet.drops[0].weight !== '') fallbackWeight = String(prevSet.drops[0].weight);
+        }
+        if (fallbackWeight === '') {
+          fallbackWeight = equipCfg.type === 'machine' ? String(equipCfg.step) : '0';
+        }
+
+        if (step.spec.type === 'drop') {
+          const dropLabels = parseDropTargets(step.spec);
+          const savedDrops = savedSet && Array.isArray(savedSet.drops) ? savedSet.drops : [];
+          const prevDrops = prevSet && Array.isArray(prevSet.drops) ? prevSet.drops : [];
+          const baseW = parseFloat(fallbackWeight) || (equipCfg.step * 2);
+          const drops = dropLabels.map((lbl, dIdx) => {
+            const sd = savedDrops[dIdx];
+            const pd = prevDrops[dIdx];
+            const w = (sd && sd.weight !== '' && sd.weight != null)
+              ? String(sd.weight)
+              : (pd && pd.weight !== '' && pd.weight != null)
+                ? String(pd.weight)
+                : String(Math.max(0, Math.round((baseW - dIdx * equipCfg.step) * 100) / 100));
+            const r = (sd && sd.reps !== '' && sd.reps != null)
+              ? String(sd.reps)
+              : (pd && pd.reps !== '' && pd.reps != null)
+                ? String(pd.reps)
+                : String(parseFirstTargetNumber(lbl));
+            return { weight: w, reps: r };
+          });
+          const d = { key: step.stepKey, weight: drops[0] ? drops[0].weight : '', reps: drops[0] ? drops[0].reps : '', pauses: '', drops };
+          state.workoutPlayer.draft = d;
+          return d;
+        }
+
+        const wVal = (savedSet && savedSet.weight !== '' && savedSet.weight != null) ? String(savedSet.weight) : fallbackWeight;
+        const rVal = (savedSet && savedSet.reps !== '' && savedSet.reps != null)
+          ? String(savedSet.reps)
+          : (prevSet && prevSet.reps !== '' && prevSet.reps != null)
+            ? String(prevSet.reps)
+            : String(parseFirstTargetNumber(step.spec.targetReps));
+        const pVal = (savedSet && savedSet.pauses !== '' && savedSet.pauses != null)
+          ? String(savedSet.pauses)
+          : (prevSet && prevSet.pauses !== '' && prevSet.pauses != null)
+            ? String(prevSet.pauses)
+            : (step.spec.type === 'rest_pause' ? '1' : '');
+
+        const d = { key: step.stepKey, weight: wVal, reps: rVal, pauses: pVal, drops: null };
+        state.workoutPlayer.draft = d;
+        return d;
+      }
+      function stopPlayerRestTimer() {
+        state.workoutPlayer.restEndMs = 0;
+        if (restTimerInterval) {
+          clearInterval(restTimerInterval);
+          restTimerInterval = null;
+        }
+        const el = document.getElementById('player-rest-chip');
+        if (el) el.style.display = 'none';
+      }
+      function updateRestTimerDom() {
+        const el = document.getElementById('player-rest-chip');
+        if (!state.workoutPlayer.restEndMs) {
+          if (el) el.style.display = 'none';
+          return;
+        }
+        const remSec = Math.ceil((state.workoutPlayer.restEndMs - Date.now()) / 1000);
+        if (remSec <= 0) {
+          if (restTimerInterval) { clearInterval(restTimerInterval); restTimerInterval = null; }
+          state.workoutPlayer.restEndMs = 0;
+          if (el) {
+            el.style.display = 'inline-flex';
+            el.textContent = '✓ ¡Listo!';
+            el.style.background = 'var(--fit-emerald-soft)';
+            el.style.color = 'var(--fit-emerald)';
+          }
+          return;
+        }
+        const mm = Math.floor(remSec / 60);
+        const ss = String(remSec % 60).padStart(2, '0');
+        if (el) {
+          el.style.display = 'inline-flex';
+          el.textContent = `⏱ ${mm}:${ss}`;
+        }
+      }
+      function startPlayerRestTimer(seconds) {
+        const sec = Number(seconds) || 0;
+        if (sec <= 0) { stopPlayerRestTimer(); return; }
+        state.workoutPlayer.restEndMs = Date.now() + sec * 1000;
+        if (restTimerInterval) clearInterval(restTimerInterval);
+        restTimerInterval = setInterval(updateRestTimerDom, 500);
+        updateRestTimerDom();
+      }
       function computeExerciseVolume(sets) {
         if (!Array.isArray(sets)) return { volume: 0, maxWeight: 0, totalReps: 0, loggedCount: 0, totalPauses: 0 };
         let volume = 0, maxWeight = 0, totalReps = 0, loggedCount = 0, totalPauses = 0;
@@ -1480,7 +1720,14 @@
         key: '<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M15 7a4 4 0 11-7.75 1.33L3 12.58V16h3v-2h2v-2h1.67A4 4 0 0115 7z"/></svg>',
         pdf: '<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z"/><path stroke-linecap="round" stroke-linejoin="round" d="M13 3v6h6M9 14h6M9 17h4"/></svg>',
         shield: '<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
-        camera: '<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M23 19a2 2 0 01-2 2H3a2 2 0 01-2-2V8a2 2 0 012-2h4l2-3h6l2 3h4a2 2 0 012 2z"/><circle cx="12" cy="13" r="4"/></svg>'
+        camera: '<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M23 19a2 2 0 01-2 2H3a2 2 0 01-2-2V8a2 2 0 012-2h4l2-3h6l2 3h4a2 2 0 012 2z"/><circle cx="12" cy="13" r="4"/></svg>',
+        play: '<svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5.14v14l11-7-11-7z"/></svg>',
+        checkLg: '<svg class="w-8 h-8" fill="none" stroke="currentColor" stroke-width="3" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>',
+        chevUp: '<svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 15l7-7 7 7"/></svg>',
+        chevDown: '<svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7"/></svg>',
+        chevLeft: '<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M15 19l-7-7 7-7"/></svg>',
+        chevRight: '<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/></svg>',
+        x: '<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>'
       };
 
       // =========================================================================
@@ -1578,6 +1825,14 @@
         }
 
         const cycle = getActiveCycleForDate(profile, state.selectedDate);
+
+        // FULL-SCREEN DISTRACTION-FREE WORKOUT PLAYER MODE
+        if (state.workoutPlayer.active && cycle && canLogProgress(profile)) {
+          app.innerHTML = renderWorkoutPlayer(profile, cycle);
+          updateRestTimerDom();
+          return;
+        }
+
         const selDate = parseDate(state.selectedDate);
         const selYear = selDate.getFullYear();
         const selMonth = selDate.getMonth();
@@ -1609,6 +1864,373 @@
             ${state.activeTab === 'perfil' ? renderProfileTab(profile, cycle) : ''}
             ${state.activeTab === 'progreso' ? renderProgressTab(profile, cycle, selYear, selMonth, activeWeek) : ''}
           </main>
+        `;
+      }
+
+      // =========================================================================
+      // FULL-SCREEN WORKOUT PLAYER (MODO PLAY SIN DISTRACCIONES)
+      // =========================================================================
+      function renderWorkoutPlayer(profile, cycle) {
+        const dateIso = state.selectedDate;
+        const unit = profile.weightUnit || 'kg';
+        const log = getDayLog(profile, dateIso);
+        const workout = getWorkoutForDate(profile, cycle, dateIso, false);
+        const activeRoutines = (workout.bodyParts || []).map(id => cycle.routines && cycle.routines[id]).filter(Boolean);
+        const queue = buildWorkoutQueue(activeRoutines, workout);
+        const totalSteps = queue.length;
+
+        if (totalSteps === 0) {
+          return `
+            <div class="min-h-screen flex items-center justify-center p-5" style="background: var(--fit-bg);">
+              <div class="fit-card p-6 max-w-md w-full text-center space-y-4">
+                <h2 class="text-lg font-bold m-0">Sin ejercicios para reproducir</h2>
+                <p class="text-xs m-0" style="color: var(--fit-muted);">La rutina seleccionada no tiene ejercicios cargados todavía.</p>
+                <button onclick="window.FC.exitWorkoutPlayer()" class="fit-btn fit-btn-primary w-full py-2.5 text-sm">Volver a Entrenamiento</button>
+              </div>
+            </div>
+          `;
+        }
+
+        const doneCount = queue.filter(item => {
+          const exLog = workout.exercises && workout.exercises[item.exId];
+          return isSetEntryDone(exLog && exLog.sets && exLog.sets[item.setIdx], item.spec);
+        }).length;
+        const pct = Math.round((doneCount / totalSteps) * 100);
+        const idx = state.workoutPlayer.index;
+        const isFinished = idx >= totalSteps;
+        const hasUpperBody = activeRoutines.some(r => r.isUpperBody);
+
+        // COMPLETION SCREEN
+        if (isFinished) {
+          let totalVol = 0;
+          Object.values(workout.exercises || {}).forEach(exL => { totalVol += computeExerciseVolume(exL.sets).volume; });
+          return `
+            <div class="min-h-screen flex flex-col" style="background: var(--fit-bg);">
+              <div class="px-4 py-3 flex items-center justify-between border-b" style="background: var(--fit-surface); border-color: var(--fit-border);">
+                <span class="text-sm font-bold" style="color: var(--fit-emerald);">¡Entrenamiento Completado!</span>
+                <button onclick="window.FC.exitWorkoutPlayer()" class="fit-btn fit-btn-secondary py-1.5 px-3 text-xs">${ICONS.x}<span>Salir</span></button>
+              </div>
+              <div class="flex-1 flex items-center justify-center p-5">
+                <div class="fit-card p-6 sm:p-8 max-w-md w-full text-center space-y-5">
+                  <div class="w-16 h-16 rounded-2xl mx-auto flex items-center justify-center text-white" style="background: var(--fit-emerald);">
+                    ${ICONS.checkLg}
+                  </div>
+                  <div class="space-y-1">
+                    <h2 class="text-xl font-extrabold m-0">¡Gran sesión, ${escapeHtml(profile.name.split(' ')[0])}!</h2>
+                    <p class="text-xs m-0" style="color: var(--fit-muted);">${activeRoutines.map(r => escapeHtml(r.name)).join(' · ')}</p>
+                  </div>
+                  <div class="grid grid-cols-2 gap-3 text-center">
+                    <div class="fit-panel p-3.5">
+                      <div class="text-xs" style="color: var(--fit-muted);">Series logradas</div>
+                      <div class="text-2xl font-extrabold tabular-nums mt-0.5" style="color: var(--fit-emerald);">${doneCount} / ${totalSteps}</div>
+                    </div>
+                    <div class="fit-panel p-3.5">
+                      <div class="text-xs" style="color: var(--fit-muted);">Volumen total</div>
+                      <div class="text-2xl font-extrabold tabular-nums mt-0.5">${fmtNum(totalVol)} ${unit}</div>
+                    </div>
+                  </div>
+                  <div class="space-y-2 text-left text-xs">
+                    ${hasUpperBody ? `
+                      <label class="fit-panel p-3 flex items-center justify-between gap-2 cursor-pointer">
+                        <span><strong>Abdomen tren superior</strong><br><span style="color: var(--fit-muted);">${escapeHtml(cycle.upperBodyAbsProtocol || '120 crunch + 80 elevaciones')}</span></span>
+                        <input type="checkbox" class="fit-check" ${log.absDone ? 'checked' : ''} onchange="window.FC.toggleAbsDone()" />
+                      </label>
+                    ` : ''}
+                    <label class="fit-panel p-3 flex items-center justify-between gap-2 cursor-pointer">
+                      <span><strong>Cardio post-entreno</strong><br><span style="color: var(--fit-muted);">${escapeHtml(cycle.cardioProtocol || '40 min de cardio')}</span></span>
+                      <input type="checkbox" class="fit-check" ${log.cardioDone ? 'checked' : ''} onchange="window.FC.toggleCardio()" />
+                    </label>
+                  </div>
+                  <div class="space-y-2 pt-1">
+                    <button onclick="window.FC.finishWorkoutPlayer()" class="fit-btn fit-btn-primary w-full py-3 text-sm">
+                      ${ICONS.checkLg}<span>Marcar sesión completada y salir</span>
+                    </button>
+                    <button onclick="window.FC.playerGoTo(${totalSteps - 1})" class="fit-btn fit-btn-secondary w-full py-2 text-xs">Volver a la última serie</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          `;
+        }
+
+        const step = queue[Math.max(0, Math.min(idx, totalSteps - 1))];
+        const draft = getPlayerStepDraft(profile, workout, step);
+        const equipCfg = getExerciseEquipConfig(step.ex, unit);
+        const prevEntry = getExerciseHistoryBefore(profile, step.exId, dateIso)[0] || null;
+        const prevSet = prevEntry && prevEntry.sets && prevEntry.sets[step.setIdx];
+        const exLog = (workout.exercises && workout.exercises[step.exId]) || { sets: [], sessionNote: '' };
+        const alreadySavedDone = isSetEntryDone(exLog.sets && exLog.sets[step.setIdx], step.spec);
+
+        let prevRefTxt = '';
+        if (prevSet) {
+          if (step.spec.type === 'drop' && Array.isArray(prevSet.drops) && prevSet.drops.length > 0) {
+            prevRefTxt = prevSet.drops.map((d, di) => `D${di + 1}: ${d.weight || 0}${unit}×${d.reps || 0}`).join(' · ');
+          } else if (prevSet.weight !== '' || prevSet.reps !== '') {
+            prevRefTxt = `${prevSet.weight || 0} ${unit} × ${prevSet.reps || 0}${step.spec.type === 'rest_pause' && prevSet.pauses !== '' && prevSet.pauses != null ? ` (${prevSet.pauses} p.)` : ''}`;
+          }
+        }
+
+        const nextStep = queue[step.queueIdx + 1] || null;
+        const nextPreview = nextStep
+          ? (nextStep.exId === step.exId
+              ? `Siguiente: Serie ${nextStep.setIdx + 1} de ${nextStep.totalSets}`
+              : `Siguiente: ${nextStep.ex.name} (S${nextStep.setIdx + 1})`)
+          : 'Última serie de la rutina';
+
+        const plateLabel = formatPlateBadge(draft.weight, equipCfg);
+
+        return `
+          <div class="min-h-screen flex flex-col" style="background: var(--fit-bg);">
+            <!-- TOP BAR COMPACTA -->
+            <div style="background: var(--fit-surface); border-bottom: 1px solid var(--fit-border);" class="sticky top-0 z-30">
+              <div class="max-w-2xl mx-auto px-3 sm:px-5 py-2.5 flex items-center justify-between gap-2">
+                <div class="min-w-0">
+                  <div class="text-xs font-bold truncate" style="color: var(--fit-emerald);">${escapeHtml(step.rtName)}</div>
+                  <div class="text-[11px] tabular-nums" style="color: var(--fit-muted);">Paso ${step.queueIdx + 1} de ${totalSteps} · ${doneCount} completas</div>
+                </div>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <button id="player-rest-chip" type="button" onclick="window.FC.playerResetTimer()" title="Tocar para ocultar temporizador"
+                    class="fit-badge fit-badge-amber tabular-nums cursor-pointer border-0 py-1 px-2.5 text-xs"
+                    style="display: ${state.workoutPlayer.restEndMs ? 'inline-flex' : 'none'};">⏱ 0:00</button>
+                  <div class="inline-flex rounded-lg p-0.5 border" style="background: var(--fit-surface-2); border-color: var(--fit-border);">
+                    <button type="button" onclick="window.FC.setWeightUnit('kg')" class="px-2 py-1 text-[11px] font-bold rounded-md cursor-pointer border-0"
+                      style="background: ${unit === 'kg' ? 'var(--fit-emerald)' : 'transparent'}; color: ${unit === 'kg' ? '#fff' : 'var(--fit-muted)'};">kg</button>
+                    <button type="button" onclick="window.FC.setWeightUnit('lb')" class="px-2 py-1 text-[11px] font-bold rounded-md cursor-pointer border-0"
+                      style="background: ${unit === 'lb' ? 'var(--fit-emerald)' : 'transparent'}; color: ${unit === 'lb' ? '#fff' : 'var(--fit-muted)'};">lb</button>
+                  </div>
+                  <button type="button" onclick="window.FC.exitWorkoutPlayer()" class="fit-btn fit-btn-secondary py-1.5 px-2.5 text-xs" title="Salir del modo entrenamiento">
+                    ${ICONS.x}<span class="hidden sm:inline">Salir</span>
+                  </button>
+                </div>
+              </div>
+              <div class="w-full h-1" style="background: var(--fit-surface-3);">
+                <div style="width: ${pct}%; height: 100%; background: var(--fit-emerald); transition: width 0.25s ease;"></div>
+              </div>
+            </div>
+
+            <!-- PANTALLA COMPLETA ENFOCADA EN LA SERIE ACTUAL -->
+            <div class="flex-1 flex flex-col justify-center max-w-2xl w-full mx-auto px-3 sm:px-5 py-4 gap-3.5">
+
+              <!-- ARRIBA: NOMBRE DEL EJERCICIO + RECOMENDACIONES -->
+              <div class="fit-card p-4 sm:p-5 space-y-3">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="fit-badge fit-badge-emerald text-xs px-2.5 py-1">SERIE ${step.setIdx + 1} DE ${step.totalSets}</span>
+                    ${step.supersetLabel ? `<span class="fit-badge fit-badge-sky text-xs px-2.5 py-1">${escapeHtml(step.supersetLabel)} · ${step.supersetPos}/${step.supersetTotal}</span>` : ''}
+                    ${step.spec.type === 'drop' ? `<span class="fit-badge fit-badge-rose text-xs px-2.5 py-1">DROP SET (${parseDropTargets(step.spec).length})</span>` : ''}
+                    ${step.spec.type === 'rest_pause' ? `<span class="fit-badge fit-badge-amber text-xs px-2.5 py-1">REST-PAUSE</span>` : ''}
+                    ${alreadySavedDone ? `<span class="fit-badge fit-badge-emerald">✓ Guardada</span>` : ''}
+                  </div>
+                  ${step.ex.restSec ? `<span class="text-xs font-semibold tabular-nums" style="color: var(--fit-muted);">Descanso: ${step.ex.restSec}s</span>` : ''}
+                </div>
+
+                <h2 class="text-xl sm:text-2xl font-extrabold m-0 leading-tight">${escapeHtml(step.ex.name)}</h2>
+
+                <!-- RECOMENDACIONES DEL EJERCICIO -->
+                <div class="p-3.5 rounded-xl text-xs sm:text-sm space-y-1.5" style="background: var(--fit-surface-2); border-left: 4px solid var(--fit-emerald);">
+                  <div class="text-[11px] font-bold uppercase tracking-wide" style="color: var(--fit-emerald);">Recomendaciones del ejercicio</div>
+                  <div style="color: var(--fit-text);">${escapeHtml(step.ex.exerciseNotes || step.routineNotes || 'Ejecución controlada, rango completo y enfoque en la contracción.')}</div>
+                  ${step.supersetLabel && step.partnerName ? `
+                    <div class="text-xs font-semibold pt-1" style="color: var(--fit-sky);">
+                      Biserie activa → al terminar esta serie pasas directo a: <strong>${escapeHtml(step.partnerName)}</strong>
+                    </div>
+                  ` : ''}
+                </div>
+
+                <!-- OBJETIVO DE REPS Y MARCA ANTERIOR -->
+                <div class="flex flex-wrap items-center justify-between gap-2 text-xs pt-0.5">
+                  <div class="px-3 py-1.5 rounded-lg font-bold" style="background: var(--fit-emerald-soft); color: var(--fit-emerald);">
+                    Repeticiones objetivo: ${escapeHtml(step.spec.targetReps)}
+                  </div>
+                  <div class="tabular-nums" style="color: var(--fit-muted);">
+                    ${prevRefTxt ? `Sesión ant.: <strong style="color: var(--fit-text);">${escapeHtml(prevRefTxt)}</strong>` : 'Primera marca registrada'}
+                  </div>
+                </div>
+              </div>
+
+              <!-- TIPO DE EQUIPO (PLACAS DE MÁQUINA vs PESO LIBRE) -->
+              <div class="fit-card p-3 space-y-2 text-xs">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="inline-flex rounded-xl p-0.5 border" style="background: var(--fit-surface-2); border-color: var(--fit-border);">
+                    <button type="button" onclick="window.FC.setPlayerEquipType('${step.exId}', 'machine')"
+                      class="px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer border-0"
+                      style="background: ${equipCfg.type === 'machine' ? 'var(--fit-emerald)' : 'transparent'}; color: ${equipCfg.type === 'machine' ? '#fff' : 'var(--fit-muted)'};">
+                      Máquina (Placas)
+                    </button>
+                    <button type="button" onclick="window.FC.setPlayerEquipType('${step.exId}', 'free')"
+                      class="px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer border-0"
+                      style="background: ${equipCfg.type === 'free' ? 'var(--fit-sky)' : 'transparent'}; color: ${equipCfg.type === 'free' ? '#fff' : 'var(--fit-muted)'};">
+                      Peso libre
+                    </button>
+                  </div>
+                  <div class="flex items-center gap-1 flex-wrap">
+                    <span class="text-[11px]" style="color: var(--fit-muted);">${equipCfg.type === 'machine' ? 'Por placa:' : 'Salto:'}</span>
+                    ${equipCfg.options.map(opt => `
+                      <button type="button" onclick="window.FC.setPlayerEquipStep('${step.exId}', ${opt})"
+                        class="px-2 py-1 rounded-lg text-[11px] font-bold cursor-pointer border tabular-nums"
+                        style="background: ${equipCfg.step === opt ? (equipCfg.type === 'machine' ? 'var(--fit-emerald-soft)' : 'var(--fit-sky-soft)') : 'var(--fit-surface-2)'}; border-color: ${equipCfg.step === opt ? (equipCfg.type === 'machine' ? 'var(--fit-emerald)' : 'var(--fit-sky)') : 'var(--fit-border)'}; color: ${equipCfg.step === opt ? (equipCfg.type === 'machine' ? 'var(--fit-emerald)' : 'var(--fit-sky)') : 'var(--fit-muted)'};">
+                        ${opt} ${unit}
+                      </button>
+                    `).join('')}
+                  </div>
+                </div>
+              </div>
+
+              <!-- CONTROLES DE PESO Y REPS + PALOMITA VERDE AL LADO -->
+              <div class="flex items-stretch gap-2.5 sm:gap-3.5">
+                <div class="flex-1 min-w-0 space-y-2.5">
+                  ${step.spec.type === 'drop' ? `
+                    ${parseDropTargets(step.spec).map((dLbl, dIdx) => {
+                      const dObj = (draft.drops && draft.drops[dIdx]) || { weight: '0', reps: '10' };
+                      const dPlate = formatPlateBadge(dObj.weight, equipCfg);
+                      return `
+                        <div class="fit-card p-3 space-y-2" style="border-left: 3px solid var(--fit-rose);">
+                          <div class="flex items-center justify-between text-xs">
+                            <span class="font-bold" style="color: var(--fit-rose);">Drop ${dIdx + 1} · Meta: ${escapeHtml(dLbl)}</span>
+                            ${dPlate ? `<span class="fit-badge fit-badge-emerald text-[11px]">${escapeHtml(dPlate)}</span>` : ''}
+                          </div>
+                          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <div class="fit-panel p-1.5 flex items-center gap-1.5">
+                              <button type="button" onclick="window.FC.playerStepDrop('${dIdx}', 'weight', -1)" class="fit-btn fit-btn-secondary w-11 h-11 p-0 shrink-0" aria-label="Bajar peso">${ICONS.chevDown}</button>
+                              <div class="flex-1 min-w-0 text-center">
+                                <div class="text-[10px] uppercase font-bold" style="color: var(--fit-muted);">Peso (${unit})</div>
+                                <input type="number" step="0.5" min="0" class="w-full bg-transparent border-0 text-center text-lg font-extrabold tabular-nums outline-none" style="color: var(--fit-text);"
+                                  value="${escapeHtml(dObj.weight)}" onchange="window.FC.playerSetDropVal(${dIdx}, 'weight', this.value)" />
+                              </div>
+                              <button type="button" onclick="window.FC.playerStepDrop('${dIdx}', 'weight', 1)" class="fit-btn fit-btn-secondary w-11 h-11 p-0 shrink-0" aria-label="Subir peso">${ICONS.chevUp}</button>
+                            </div>
+                            <div class="fit-panel p-1.5 flex items-center gap-1.5">
+                              <button type="button" onclick="window.FC.playerStepDrop('${dIdx}', 'reps', -1)" class="fit-btn fit-btn-secondary w-11 h-11 p-0 shrink-0" aria-label="Bajar reps">${ICONS.chevDown}</button>
+                              <div class="flex-1 min-w-0 text-center">
+                                <div class="text-[10px] uppercase font-bold" style="color: var(--fit-muted);">Reps</div>
+                                <input type="number" step="1" min="0" class="w-full bg-transparent border-0 text-center text-lg font-extrabold tabular-nums outline-none" style="color: var(--fit-text);"
+                                  value="${escapeHtml(dObj.reps)}" onchange="window.FC.playerSetDropVal(${dIdx}, 'reps', this.value)" />
+                              </div>
+                              <button type="button" onclick="window.FC.playerStepDrop('${dIdx}', 'reps', 1)" class="fit-btn fit-btn-secondary w-11 h-11 p-0 shrink-0" aria-label="Subir reps">${ICONS.chevUp}</button>
+                            </div>
+                          </div>
+                        </div>
+                      `;
+                    }).join('')}
+                  ` : `
+                    <!-- STEPPER PESO -->
+                    <div class="fit-card p-3.5 space-y-2">
+                      <div class="flex items-center justify-between text-xs">
+                        <span class="font-bold uppercase tracking-wide" style="color: var(--fit-muted);">
+                          ${equipCfg.type === 'machine' ? `Peso en máquina (${unit})` : `Peso libre (${unit})`}
+                        </span>
+                        ${plateLabel ? `<span class="fit-badge fit-badge-emerald font-bold">${escapeHtml(plateLabel)}</span>` : `<span class="text-[11px]" style="color: var(--fit-dim);">±${equipCfg.step} ${unit}</span>`}
+                      </div>
+                      <div class="flex items-center gap-2">
+                        <button type="button" onclick="window.FC.playerStepField('weight', -1)"
+                          class="fit-btn fit-btn-secondary w-13 h-13 sm:w-14 sm:h-14 p-0 shrink-0 rounded-xl" style="min-width: 52px; min-height: 52px;" aria-label="Bajar peso">
+                          ${ICONS.chevDown}
+                        </button>
+                        <div class="flex-1 min-w-0 fit-panel py-2 px-2 text-center">
+                          <input type="number" step="0.5" min="0" class="w-full bg-transparent border-0 text-center text-2xl sm:text-3xl font-extrabold tabular-nums outline-none" style="color: var(--fit-text);"
+                            value="${escapeHtml(draft.weight)}" onchange="window.FC.playerSetDraft('weight', this.value)" />
+                          <div class="text-[11px] font-semibold" style="color: var(--fit-muted);">${unit}${equipCfg.type === 'machine' ? ` · ${equipCfg.step} ${unit}/placa` : ''}</div>
+                        </div>
+                        <button type="button" onclick="window.FC.playerStepField('weight', 1)"
+                          class="fit-btn fit-btn-secondary w-13 h-13 sm:w-14 sm:h-14 p-0 shrink-0 rounded-xl" style="min-width: 52px; min-height: 52px;" aria-label="Subir peso">
+                          ${ICONS.chevUp}
+                        </button>
+                      </div>
+                    </div>
+
+                    <!-- STEPPER REPETICIONES -->
+                    <div class="fit-card p-3.5 space-y-2">
+                      <div class="flex items-center justify-between text-xs">
+                        <span class="font-bold uppercase tracking-wide" style="color: var(--fit-muted);">Repeticiones hechas</span>
+                        <span class="font-bold" style="color: var(--fit-emerald);">Meta: ${escapeHtml(step.spec.targetReps)}</span>
+                      </div>
+                      <div class="flex items-center gap-2">
+                        <button type="button" onclick="window.FC.playerStepField('reps', -1)"
+                          class="fit-btn fit-btn-secondary w-13 h-13 sm:w-14 sm:h-14 p-0 shrink-0 rounded-xl" style="min-width: 52px; min-height: 52px;" aria-label="Bajar repeticiones">
+                          ${ICONS.chevDown}
+                        </button>
+                        <div class="flex-1 min-w-0 fit-panel py-2 px-2 text-center">
+                          <input type="number" step="1" min="0" class="w-full bg-transparent border-0 text-center text-2xl sm:text-3xl font-extrabold tabular-nums outline-none" style="color: var(--fit-text);"
+                            value="${escapeHtml(draft.reps)}" onchange="window.FC.playerSetDraft('reps', this.value)" />
+                          <div class="text-[11px] font-semibold" style="color: var(--fit-muted);">repeticiones</div>
+                        </div>
+                        <button type="button" onclick="window.FC.playerStepField('reps', 1)"
+                          class="fit-btn fit-btn-secondary w-13 h-13 sm:w-14 sm:h-14 p-0 shrink-0 rounded-xl" style="min-width: 52px; min-height: 52px;" aria-label="Subir repeticiones">
+                          ${ICONS.chevUp}
+                        </button>
+                      </div>
+                    </div>
+
+                    ${step.spec.type === 'rest_pause' ? `
+                      <!-- STEPPER PAUSAS REST-PAUSE -->
+                      <div class="fit-card p-3 space-y-1.5" style="border-color: var(--fit-amber);">
+                        <div class="flex items-center justify-between text-xs">
+                          <span class="font-bold uppercase tracking-wide" style="color: var(--fit-amber);">Pausas en Rest-Pause</span>
+                          <span class="text-[11px]" style="color: var(--fit-muted);">Para completar las reps</span>
+                        </div>
+                        <div class="flex items-center gap-2">
+                          <button type="button" onclick="window.FC.playerStepField('pauses', -1)" class="fit-btn fit-btn-secondary w-11 h-11 p-0 shrink-0" aria-label="Menos pausas">${ICONS.chevDown}</button>
+                          <div class="flex-1 fit-panel py-1.5 text-center">
+                            <input type="number" step="1" min="0" max="20" class="w-full bg-transparent border-0 text-center text-xl font-extrabold tabular-nums outline-none" style="color: var(--fit-amber);"
+                              value="${escapeHtml(draft.pauses)}" onchange="window.FC.playerSetDraft('pauses', this.value)" />
+                          </div>
+                          <button type="button" onclick="window.FC.playerStepField('pauses', 1)" class="fit-btn fit-btn-secondary w-11 h-11 p-0 shrink-0" aria-label="Más pausas">${ICONS.chevUp}</button>
+                        </div>
+                      </div>
+                    ` : ''}
+                  `}
+                </div>
+
+                <!-- PALOMITA VERDE AL LADO PARA GUARDAR Y PASAR AL SIGUIENTE -->
+                <button type="button" onclick="window.FC.playerConfirmAndNext()"
+                  class="fit-btn fit-btn-primary flex-col justify-center items-center w-[76px] sm:w-28 shrink-0 rounded-2xl p-2 text-center shadow-lg"
+                  style="min-height: 140px;" title="Guardar serie y pasar al siguiente">
+                  ${ICONS.checkLg}
+                  <span class="text-[11px] sm:text-xs font-extrabold uppercase tracking-wide leading-tight mt-1">Listo</span>
+                </button>
+              </div>
+
+              <!-- SIGUIENTE EN LA COLA + NOTA OPCIONAL -->
+              <div class="flex flex-wrap items-center justify-between gap-2 text-xs px-1">
+                <span class="truncate" style="color: var(--fit-muted);">${escapeHtml(nextPreview)}</span>
+                <button type="button" onclick="window.FC.playerToggleNote()" class="fit-btn fit-btn-secondary py-1 px-2.5 text-[11px]">
+                  ${ICONS.note}<span>${exLog.sessionNote ? 'Ver/editar nota' : 'Nota del ejercicio'}</span>
+                </button>
+              </div>
+
+              ${state.workoutPlayer.showNote ? `
+                <div class="fit-card p-3 space-y-1.5 text-xs">
+                  <label class="font-bold block" style="color: var(--fit-muted);">Observación de hoy — ${escapeHtml(step.ex.name)}:</label>
+                  <input type="text" class="fit-input w-full text-xs" placeholder="Ej. Me sentí fuerte, subir 1 placa la próxima semana..."
+                    value="${escapeHtml(exLog.sessionNote || '')}"
+                    oninput="window.FC.updateExerciseSessionNote('${step.exId}', this.value, ${step.totalSets})" />
+                </div>
+              ` : ''}
+            </div>
+
+            <!-- BARRA INFERIOR DE NAVEGACIÓN -->
+            <div style="background: var(--fit-surface); border-top: 1px solid var(--fit-border);" class="sticky bottom-0 z-20">
+              <div class="max-w-2xl mx-auto px-3 sm:px-5 py-2.5 flex items-center justify-between gap-2">
+                <button type="button" onclick="window.FC.playerGoTo(${step.queueIdx - 1})" ${step.queueIdx === 0 ? 'disabled' : ''}
+                  class="fit-btn fit-btn-secondary py-2 px-3 text-xs ${step.queueIdx === 0 ? 'opacity-40' : ''}">
+                  ${ICONS.chevLeft}<span>Anterior</span>
+                </button>
+
+                <select onchange="window.FC.playerGoTo(Number(this.value))" class="fit-select flex-1 max-w-[240px] text-xs font-semibold py-1.5" aria-label="Ir a serie">
+                  ${queue.map(qItem => {
+                    const qLog = workout.exercises && workout.exercises[qItem.exId];
+                    const qDone = isSetEntryDone(qLog && qLog.sets && qLog.sets[qItem.setIdx], qItem.spec);
+                    return `<option value="${qItem.queueIdx}" ${qItem.queueIdx === step.queueIdx ? 'selected' : ''}>${qDone ? '✓ ' : ''}${qItem.queueIdx + 1}. ${escapeHtml(qItem.ex.name)} (S${qItem.setIdx + 1}/${qItem.totalSets})</option>`;
+                  }).join('')}
+                </select>
+
+                <button type="button" onclick="window.FC.playerGoTo(${step.queueIdx + 1})"
+                  class="fit-btn fit-btn-secondary py-2 px-3 text-xs">
+                  <span>${step.queueIdx + 1 >= totalSteps ? 'Resumen' : 'Omitir'}</span>${ICONS.chevRight}
+                </button>
+              </div>
+            </div>
+          </div>
         `;
       }
 
@@ -2250,13 +2872,18 @@
         const editPlan = canEditPlan(profile);
         const canLog = canLogProgress(profile);
         const isChangingRoutine = canLog && (state.changingWorkoutDate === dateIso || activeRoutines.length === 0);
+        const playerQueue = buildWorkoutQueue(activeRoutines, workout);
+        const playerDoneSets = playerQueue.filter(item => {
+          const exL = workout.exercises && workout.exercises[item.exId];
+          return isSetEntryDone(exL && exL.sets && exL.sets[item.setIdx], item.spec);
+        }).length;
 
         return `
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 class="text-base sm:text-lg font-bold m-0">Entrenamiento — ${DAYS_ES[dow - 1]} (${fmtShortDate(dateIso)})</h2>
               <p class="text-xs m-0" style="color: var(--fit-muted);">
-                ${canLog ? 'Captura tus pesos y repeticiones en tiempo real; cada hilera se ilumina en verde automáticamente.' : 'Consulta en modo solo lectura de la rutina y cargas registradas.'}
+                ${canLog ? 'Dale Play para entrenar serie por serie en pantalla completa o captura directo en la tabla.' : 'Consulta en modo solo lectura de la rutina y cargas registradas.'}
               </p>
             </div>
             <div class="flex flex-wrap items-center gap-2">
@@ -2304,13 +2931,21 @@
                 }).join('')}
               </div>
             ` : `
-              <div class="flex flex-wrap items-center gap-2">
-                ${activeRoutines.map(rt => `
-                  <span class="px-3 py-1.5 rounded-xl text-xs font-bold border inline-flex items-center gap-1.5"
-                    style="background-color: var(--fit-emerald-soft); border-color: var(--fit-emerald); color: var(--fit-emerald);">
-                    ✓ ${escapeHtml(rt.name)}
-                  </span>
-                `).join('')}
+              <div class="flex flex-wrap items-center justify-between gap-2.5">
+                <div class="flex flex-wrap items-center gap-2">
+                  ${activeRoutines.map(rt => `
+                    <span class="px-3 py-1.5 rounded-xl text-xs font-bold border inline-flex items-center gap-1.5"
+                      style="background-color: var(--fit-emerald-soft); border-color: var(--fit-emerald); color: var(--fit-emerald);">
+                      ✓ ${escapeHtml(rt.name)}
+                    </span>
+                  `).join('')}
+                </div>
+                ${canLog && playerQueue.length > 0 ? `
+                  <button onclick="window.FC.startWorkoutPlayer()" class="fit-btn fit-btn-primary py-2.5 px-4 text-sm font-extrabold shadow-md">
+                    ${ICONS.play}
+                    <span>${playerDoneSets > 0 && playerDoneSets < playerQueue.length ? `Continuar Entrenamiento (${playerDoneSets}/${playerQueue.length})` : (playerDoneSets === playerQueue.length ? 'Revisar en Modo Play' : 'Iniciar Entrenamiento')}</span>
+                  </button>
+                ` : ''}
               </div>
             `}
 
@@ -4620,6 +5255,213 @@
           state.changingWorkoutDate = '';
           render();
           showToast('Rutina del día fijada');
+        },
+        // Full-Screen Workout Player Actions
+        startWorkoutPlayer() {
+          const p = getProfile();
+          if (!canLogProgress(p)) { showToast('Modo solo consulta (Administrador)'); return; }
+          const c = getActiveCycleForDate(p, state.selectedDate);
+          if (!c) return;
+          const w = getWorkoutForDate(p, c, state.selectedDate, true);
+          const activeRoutines = (w.bodyParts || []).map(id => c.routines && c.routines[id]).filter(Boolean);
+          const queue = buildWorkoutQueue(activeRoutines, w);
+          if (queue.length === 0) { showToast('Esta rutina no tiene ejercicios todavía'); return; }
+          const firstPending = queue.findIndex(item => {
+            const exL = w.exercises && w.exercises[item.exId];
+            return !isSetEntryDone(exL && exL.sets && exL.sets[item.setIdx], item.spec);
+          });
+          state.workoutPlayer.active = true;
+          state.workoutPlayer.index = firstPending >= 0 ? firstPending : 0;
+          state.workoutPlayer.draft = null;
+          state.workoutPlayer.showNote = false;
+          render();
+        },
+        exitWorkoutPlayer() {
+          state.workoutPlayer.active = false;
+          state.workoutPlayer.draft = null;
+          state.workoutPlayer.showNote = false;
+          stopPlayerRestTimer();
+          render();
+          if (pendingRemoteReload) {
+            pendingRemoteReload = false;
+            loadAllFromCloud(true);
+          }
+        },
+        finishWorkoutPlayer() {
+          const p = getProfile();
+          if (canLogProgress(p)) {
+            const c = getActiveCycleForDate(p, state.selectedDate);
+            const w = getWorkoutForDate(p, c, state.selectedDate, true);
+            w.completed = true;
+            syncDayLogToCloud(p.id, state.selectedDate, getDayLog(p, state.selectedDate));
+          }
+          state.workoutPlayer.active = false;
+          state.workoutPlayer.draft = null;
+          state.workoutPlayer.showNote = false;
+          stopPlayerRestTimer();
+          render();
+          showToast('¡Entrenamiento completado y guardado en la nube!');
+        },
+        playerGoTo(newIdx) {
+          const p = getProfile(), c = getActiveCycleForDate(p, state.selectedDate);
+          if (!p || !c) return;
+          const w = getWorkoutForDate(p, c, state.selectedDate, false);
+          const activeRoutines = (w.bodyParts || []).map(id => c.routines && c.routines[id]).filter(Boolean);
+          const queue = buildWorkoutQueue(activeRoutines, w);
+          state.workoutPlayer.index = Math.max(0, Math.min(Number(newIdx) || 0, queue.length));
+          state.workoutPlayer.draft = null;
+          state.workoutPlayer.showNote = false;
+          render();
+        },
+        playerToggleNote() {
+          state.workoutPlayer.showNote = !state.workoutPlayer.showNote;
+          render();
+        },
+        playerResetTimer() {
+          stopPlayerRestTimer();
+        },
+        setPlayerEquipType(exId, type) {
+          if (!state.equipOverrides) state.equipOverrides = {};
+          const prev = state.equipOverrides[exId] || {};
+          state.equipOverrides[exId] = { type };
+          saveUiPrefs();
+          // If weight in draft is 0 and switching to machine, snap to 1 plate for convenience
+          const p = getProfile();
+          const unit = (p && p.weightUnit) || 'kg';
+          const cfg = getExerciseEquipConfig({ id: exId, name: '' }, unit);
+          if (state.workoutPlayer.draft && type === 'machine' && prev.type !== 'machine') {
+            const curW = parseFloat(state.workoutPlayer.draft.weight);
+            if (isNaN(curW) || curW === 0) state.workoutPlayer.draft.weight = String(cfg.step);
+          }
+          render();
+        },
+        setPlayerEquipStep(exId, stepVal) {
+          const p = getProfile();
+          const unit = (p && p.weightUnit) || 'kg';
+          if (!state.equipOverrides) state.equipOverrides = {};
+          const cur = state.equipOverrides[exId] || {};
+          const c = getActiveCycleForDate(p, state.selectedDate);
+          const w = getWorkoutForDate(p, c, state.selectedDate, false);
+          const activeRoutines = (w.bodyParts || []).map(id => c.routines && c.routines[id]).filter(Boolean);
+          const q = buildWorkoutQueue(activeRoutines, w);
+          const stepItem = q[state.workoutPlayer.index];
+          const curType = cur.type || detectExerciseEquipment(stepItem ? stepItem.ex.name : '');
+          state.equipOverrides[exId] = {
+            ...cur,
+            type: curType,
+            [unit === 'lb' ? 'stepLb' : 'stepKg']: Number(stepVal)
+          };
+          saveUiPrefs();
+          render();
+        },
+        playerSetDraft(field, val) {
+          if (!state.workoutPlayer.draft) return;
+          state.workoutPlayer.draft[field] = String(val ?? '');
+          render();
+        },
+        playerStepField(field, dir) {
+          const p = getProfile(), c = getActiveCycleForDate(p, state.selectedDate);
+          if (!p || !c) return;
+          const w = getWorkoutForDate(p, c, state.selectedDate, false);
+          const activeRoutines = (w.bodyParts || []).map(id => c.routines && c.routines[id]).filter(Boolean);
+          const queue = buildWorkoutQueue(activeRoutines, w);
+          const step = queue[state.workoutPlayer.index];
+          if (!step) return;
+          const draft = getPlayerStepDraft(p, w, step);
+          const unit = p.weightUnit || 'kg';
+          const cfg = getExerciseEquipConfig(step.ex, unit);
+
+          if (field === 'weight') {
+            const cur = parseFloat(draft.weight);
+            const base = isNaN(cur) ? 0 : cur;
+            const next = Math.max(0, Math.round((base + dir * cfg.step) * 100) / 100);
+            draft.weight = String(next);
+          } else if (field === 'reps') {
+            const cur = parseInt(draft.reps, 10);
+            const base = isNaN(cur) ? 0 : cur;
+            draft.reps = String(Math.max(0, base + dir));
+          } else if (field === 'pauses') {
+            const cur = parseInt(draft.pauses, 10);
+            const base = isNaN(cur) ? 0 : cur;
+            draft.pauses = String(Math.max(0, Math.min(20, base + dir)));
+          }
+          render();
+        },
+        playerSetDropVal(dropIdx, field, val) {
+          if (!state.workoutPlayer.draft || !Array.isArray(state.workoutPlayer.draft.drops)) return;
+          if (!state.workoutPlayer.draft.drops[dropIdx]) return;
+          state.workoutPlayer.draft.drops[dropIdx][field] = String(val ?? '');
+          render();
+        },
+        playerStepDrop(dropIdx, field, dir) {
+          const p = getProfile(), c = getActiveCycleForDate(p, state.selectedDate);
+          if (!p || !c) return;
+          const w = getWorkoutForDate(p, c, state.selectedDate, false);
+          const activeRoutines = (w.bodyParts || []).map(id => c.routines && c.routines[id]).filter(Boolean);
+          const queue = buildWorkoutQueue(activeRoutines, w);
+          const step = queue[state.workoutPlayer.index];
+          if (!step) return;
+          const draft = getPlayerStepDraft(p, w, step);
+          if (!Array.isArray(draft.drops) || !draft.drops[dropIdx]) return;
+          const cfg = getExerciseEquipConfig(step.ex, p.weightUnit || 'kg');
+          const dIdx = Number(dropIdx);
+          if (field === 'weight') {
+            const cur = parseFloat(draft.drops[dIdx].weight);
+            const base = isNaN(cur) ? 0 : cur;
+            draft.drops[dIdx].weight = String(Math.max(0, Math.round((base + dir * cfg.step) * 100) / 100));
+          } else if (field === 'reps') {
+            const cur = parseInt(draft.drops[dIdx].reps, 10);
+            const base = isNaN(cur) ? 0 : cur;
+            draft.drops[dIdx].reps = String(Math.max(0, base + dir));
+          }
+          render();
+        },
+        playerConfirmAndNext() {
+          const p = getProfile();
+          if (!canLogProgress(p)) { showToast('Modo solo consulta (Administrador)'); return; }
+          const c = getActiveCycleForDate(p, state.selectedDate);
+          if (!c) return;
+          const w = getWorkoutForDate(p, c, state.selectedDate, true);
+          const activeRoutines = (w.bodyParts || []).map(id => c.routines && c.routines[id]).filter(Boolean);
+          const queue = buildWorkoutQueue(activeRoutines, w);
+          const step = queue[state.workoutPlayer.index];
+          if (!step) return;
+
+          const draft = getPlayerStepDraft(p, w, step);
+          if (!w.exercises[step.exId]) w.exercises[step.exId] = { sets: [], sessionNote: '' };
+          while (w.exercises[step.exId].sets.length < Math.max(step.totalSets, step.setIdx + 1)) {
+            w.exercises[step.exId].sets.push({ weight: '', reps: '', pauses: '', done: false });
+          }
+          const targetSet = w.exercises[step.exId].sets[step.setIdx];
+
+          if (step.spec.type === 'drop') {
+            const drops = (draft.drops || []).map(d => ({ weight: String(d.weight ?? '0'), reps: String(d.reps ?? '0') }));
+            targetSet.drops = drops;
+            targetSet.weight = drops[0] ? drops[0].weight : '';
+            targetSet.reps = drops[0] ? drops[0].reps : '';
+            targetSet.done = drops.length > 0 && drops.every(d => d.weight.trim() !== '' && d.reps.trim() !== '');
+          } else {
+            targetSet.weight = String(draft.weight ?? '0');
+            targetSet.reps = String(draft.reps ?? '0');
+            if (step.spec.type === 'rest_pause') targetSet.pauses = String(draft.pauses ?? '0');
+            targetSet.done = targetSet.weight.trim() !== '' && targetSet.reps.trim() !== '';
+          }
+
+          syncDayLogToCloud(p.id, state.selectedDate, getDayLog(p, state.selectedDate));
+
+          // Start rest timer ONLY if not mid-biserie (so in a biserie you jump straight to exercise 2, and rest after finishing the pair!)
+          const isMidBiserie = Boolean(step.supersetLabel && step.supersetPos < step.supersetTotal);
+          if (!isMidBiserie && step.ex.restSec > 0 && step.queueIdx + 1 < queue.length) {
+            startPlayerRestTimer(step.ex.restSec);
+          } else if (isMidBiserie) {
+            stopPlayerRestTimer();
+          }
+
+          state.workoutPlayer.index = step.queueIdx + 1;
+          state.workoutPlayer.draft = null;
+          state.workoutPlayer.showNote = false;
+          render();
+          showToast(isMidBiserie ? `✓ Serie guardada → sigue ${step.partnerName}` : '✓ Serie guardada');
         },
         saveDefaultDowSchedule() {
           const p = getProfile();
